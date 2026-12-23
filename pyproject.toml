@@ -19,7 +19,7 @@ dependencies = [
     "python-multipart==0.0.34",
     "httpx==0.28.1",
     "pyjwt==2.15.1",
-    "cryptography==50.0.2",
+    "cryptography==51.0.1",
     "mcp==2.3.0",
 ]
 
