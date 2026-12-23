@@ -71,6 +71,7 @@ class CheckResult:
     kind: str
     outcome: str  # changed, unchanged, failed
     detail: str | None = None
+    error: EsiError | None = None  # what went wrong, when it failed
 
 
 def ensure_character(db: sqlite3.Connection, character_id: int, name: str) -> None:
@@ -239,7 +240,7 @@ def collect(
             raise
         except EsiError as exc:
             _record_failure(db, character_id, kind.name, str(exc))
-            results.append(CheckResult(kind.name, "failed", str(exc)))
+            results.append(CheckResult(kind.name, "failed", str(exc), exc))
             continue
         changed = record(db, character_id, kind.name, sanitise(db, kind.name, result.data))
         results.append(CheckResult(kind.name, "changed" if changed else "unchanged"))

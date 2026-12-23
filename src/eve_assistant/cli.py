@@ -1066,15 +1066,17 @@ def _cmd_account_state(args) -> int:
 
 
 def _cmd_alerts_setup(_args, ask=None) -> int:
-    """Enter the Discord webhook and ntfy topic at a hidden prompt (never echoed)."""
+    """Enter the Discord webhook and health alerts' address at a hidden prompt (never echoed)."""
     import getpass
 
     ask = ask or getpass.getpass
     secrets = default_store()
     saved = alerts.addresses(secrets)
-    print("Alerts: in-game actions go to Discord, the tool's health to ntfy. Both are optional.")
+    print("Alerts: in-game actions go to Discord. Problems with the tool itself go to a separate")
+    print("health address, one that takes ntfy-style messages. Both are optional.")
     print("Press Enter to keep what's saved, or type - to remove it. Nothing you type is shown.")
-    for channel, what in (("discord", "Discord webhook address"), ("ntfy", "ntfy topic address")):
+    asked = (("discord", "Discord webhook address"), ("ntfy", "Health alerts' address"))
+    for channel, what in asked:
         state = "saved" if channel in saved else "not set"
         answer = ask(f"{what} ({state}): ").strip()
         if not answer:
@@ -1129,7 +1131,7 @@ def build_parser() -> argparse.ArgumentParser:
     characters.set_defaults(func=_cmd_characters)
 
     commands.add_parser(
-        "alerts-setup", help="enter the Discord webhook and ntfy topic for alerts"
+        "alerts-setup", help="enter the Discord webhook and health alerts' address"
     ).set_defaults(func=_cmd_alerts_setup)
     commands.add_parser("alerts-test", help="send a test alert to each channel").set_defaults(
         func=_cmd_alerts_test

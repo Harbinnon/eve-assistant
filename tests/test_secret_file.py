@@ -63,13 +63,13 @@ def test_the_key_and_path_come_from_the_environment(tmp_path, key, monkeypatch):
 
 
 @respx.mock
-def test_alert_addresses_and_the_ntfy_token_from_the_environment(monkeypatch):
+def test_alert_addresses_and_the_health_token_from_the_environment(monkeypatch):
     monkeypatch.setenv("EVE_ASSISTANT_NTFY_URL", "https://ntfy.example/eve")
     monkeypatch.setenv("EVE_ASSISTANT_NTFY_TOKEN", "tk_test")  # pragma: allowlist secret
     assert alerts.addresses(None) == {"ntfy": "https://ntfy.example/eve"}
     route = respx.post("https://ntfy.example/eve").mock(return_value=httpx.Response(200))
     db = store.connect(":memory:")
     with httpx.Client() as http:
-        assert alerts.send(db, None, http, alerts.health_alerts(["ESI is down"])) == (1, [])
+        assert alerts.send(db, None, http, [alerts.Alert("health:a", "ntfy", "x")]) == (1, [])
     assert route.calls[0].request.headers["Authorization"] == "Bearer tk_test"
     db.close()

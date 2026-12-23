@@ -23,7 +23,7 @@ store values, manufacturing from your blueprints, military campaigns), and a tra
 best run in plans), and corporations, nullsec and Planetary Interaction
 (corp tax and your corp's buyback, the sovereignty map and jump bridges,
 your colonies' extractor timers and what they make), and alerts and hosted
-mode (in-game actions to Discord, the tool's health to ntfy, an always-on
+mode (in-game actions to Discord, health alerts about the tool itself, an always-on
 copy on your own server behind its sign-in). Next: running it on the
 server for real, as 1.0.** The design is in
 [docs/design.md](docs/design.md) and the plan from here in
@@ -124,7 +124,7 @@ such. See design section 6.6.
 eve-assistant login                    log a character in (opens EVE's login page)
 eve-assistant characters [--check]     list logged-in characters, optionally test tokens
 eve-assistant logout <character id>    forget a character's token on this PC
-eve-assistant alerts-setup             enter the Discord webhook and ntfy topic (hidden prompt)
+eve-assistant alerts-setup             enter the Discord webhook and health alerts' address (hidden)
 eve-assistant alerts-test              send a test alert to each channel set up
 eve-assistant serve --hosted           run as the hosted copy (on your server)
 eve-assistant send-logs [--watch 5]    send new mining lines to the hosted copy

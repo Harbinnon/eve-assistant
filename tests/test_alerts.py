@@ -1,4 +1,5 @@
-"""Alerts (roadmap 7.1): in-game actions to Discord, health to ntfy, each once."""
+"""Alerts (roadmap 7.1): in-game actions to Discord, each once, and how both channels
+are sent to. What is worth a health alert: test_health.py."""
 
 import json
 from datetime import datetime, timedelta
@@ -12,7 +13,7 @@ from eve_assistant.secrets_store import MemoryStore
 
 NOW = datetime.fromisoformat("2026-10-19T12:00:00+00:00")
 WEBHOOK = "https://discord.com/api/webhooks/1/abc"
-TOPIC = "https://ntfy.example/eve-health"
+TOPIC = "https://health.example/eve"
 
 
 @pytest.fixture
@@ -40,7 +41,7 @@ def test_addresses_are_checked_saved_and_removed():
     with pytest.raises(alerts.AlertError, match="Discord webhook"):
         alerts.save_address(found, "discord", "https://example.com/hook")
     with pytest.raises(alerts.AlertError, match="https://"):
-        alerts.save_address(found, "ntfy", "http://ntfy.example/x")
+        alerts.save_address(found, "ntfy", "http://health.example/x")
     alerts.save_address(found, "discord", f" {WEBHOOK} ")
     assert alerts.addresses(found) == {"discord": WEBHOOK}
     alerts.save_address(found, "discord", None)
@@ -116,16 +117,22 @@ def _queue_snapshot(db):
 @respx.mock
 def test_each_alert_is_sent_once_with_a_link(db, secrets):
     discord = respx.post(WEBHOOK).mock(return_value=httpx.Response(204))
-    ntfy = respx.post(TOPIC).mock(return_value=httpx.Response(200))
+    topic = respx.post(TOPIC).mock(return_value=httpx.Response(200))
     found = [alerts.Alert("job:1", "discord", "Miner: an industry job has finished."),
-             *alerts.health_alerts(["Miner: token refresh failed"] * 2, NOW)]  # fmt: skip
+             alerts.Alert("health:a", "ntfy", "It's down."),
+             alerts.Alert("health:b", "ntfy", "Log in.", "/characters", "high")]  # fmt: skip
     with httpx.Client() as http:
-        assert alerts.send(db, secrets, http, found) == (2, [])
+        assert alerts.send(db, secrets, http, found) == (3, [])
         assert alerts.send(db, secrets, http, found) == (0, [])  # already sent
     body = json.loads(discord.calls[0].request.content)
     assert body["content"] == "Miner: an industry job has finished.\n<http://127.0.0.1:8700/today>"
-    assert ntfy.calls[0].request.content == b"Miner: token refresh failed"
-    assert ntfy.calls[0].request.headers["Title"] == "EVE Assistant"
+    calm, urgent = (call.request for call in topic.calls)
+    assert calm.content == b"It's down."
+    assert calm.headers["Title"] == "EVE Assistant"
+    assert calm.headers["Click"] == "http://127.0.0.1:8700/today"
+    assert "Priority" not in calm.headers
+    assert urgent.headers["Click"] == "http://127.0.0.1:8700/characters"
+    assert urgent.headers["Priority"] == "high"
     with pytest.raises(Exception, match="append-only"):
         db.execute("DELETE FROM sent_alerts")
 
@@ -144,15 +151,17 @@ def test_a_channel_without_an_address_sends_and_records_nothing(db):
     only_discord = MemoryStore()
     alerts.save_address(only_discord, "discord", WEBHOOK)
     with httpx.Client() as http:
-        assert alerts.send(db, only_discord, http, alerts.health_alerts(["x"], NOW)) == (0, [])
+        found = [alerts.Alert("health:a", "ntfy", "x")]
+        assert alerts.send(db, only_discord, http, found) == (0, [])
     assert db.execute("SELECT COUNT(*) FROM sent_alerts").fetchone()[0] == 0
 
 
-def test_health_alerts_repeat_at_most_hourly():
-    first = alerts.health_alerts(["ESI is down"], NOW)[0]
-    same_hour = alerts.health_alerts(["ESI is down"], NOW + timedelta(minutes=30))[0]
-    next_hour = alerts.health_alerts(["ESI is down"], NOW + timedelta(hours=1))[0]
-    assert first.key == same_hour.key != next_hour.key
+@respx.mock
+def test_a_failed_health_alert_says_which_without_its_address(db, secrets):
+    respx.post(TOPIC).mock(return_value=httpx.Response(500))
+    with httpx.Client() as http:
+        sent, problems = alerts.send(db, secrets, http, [alerts.Alert("health:a", "ntfy", "x")])
+    assert (sent, problems) == (0, ["Health alert failed: HTTPStatusError"])
 
 
 def test_setup_asks_at_a_hidden_prompt_and_never_prints_the_address(monkeypatch, capsys):

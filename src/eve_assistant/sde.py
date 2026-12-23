@@ -96,7 +96,12 @@ def _kept_attribute_ids(names: dict[int, str]) -> frozenset[int]:
 
 
 class SdeError(Exception):
-    pass
+    """unreachable: CCP's server didn't answer the daily check (it's asked again
+    every tick), which is an outage rather than static data that won't load."""
+
+    def __init__(self, message: str, status: int | None = None, unreachable: bool = False):
+        super().__init__(message)
+        self.status, self.unreachable = status, unreachable
 
 
 @dataclass(frozen=True)
@@ -116,8 +121,11 @@ def latest_build(http: httpx.Client) -> SdeBuild:
         response = http.get(LATEST_URL)
         response.raise_for_status()
     except httpx.HTTPError as exc:
+        status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
         raise SdeError(
-            f"Could not check the latest static data: {exc.__class__.__name__}"
+            f"Could not check the latest static data: {exc.__class__.__name__}",
+            status,
+            unreachable=True,
         ) from None
     for line in response.text.splitlines():
         if line.strip():
@@ -546,6 +554,11 @@ UPDATE_ERRORS = (SdeError, OSError, sqlite3.Error, zipfile.BadZipFile, KeyError,
 def update_state(db: sqlite3.Connection) -> dict | None:
     row = db.execute("SELECT value FROM settings WHERE key = ?", (UPDATE_SETTING,)).fetchone()
     return json.loads(row[0]) if row else None
+
+
+def update_failed(db: sqlite3.Connection) -> bool:
+    """Whether the last update failed and is still wanted (the next try is hours away)."""
+    return (update_state(db) or {}).get("state") == "failed" and update_status(db).needs_update
 
 
 def _set_state(db: sqlite3.Connection, state: str, now: datetime, **extra) -> None:
