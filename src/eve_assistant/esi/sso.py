@@ -145,12 +145,19 @@ def _token_request(client: httpx.Client, form: dict[str, str]) -> TokenSet:
             refusal=error if refused else "",
             outage=not refused,
         )
-    body = response.json()
-    return TokenSet(
-        access_token=body["access_token"],
-        refresh_token=body["refresh_token"],
-        expires_at=time.time() + int(body.get("expires_in", 1200)),
-    )
+    try:
+        body = response.json()
+        return TokenSet(
+            access_token=body["access_token"],
+            refresh_token=body["refresh_token"],
+            expires_at=time.time() + int(body.get("expires_in", 1200)),
+        )
+    except (ValueError, KeyError, TypeError):  # a 200 from something in front of it
+        raise SSOError(
+            "EVE's login service answered with something other than a login.",
+            response.status_code,
+            outage=True,
+        ) from None
 
 
 def exchange_code(client: httpx.Client, client_id: str, code: str, verifier: str) -> TokenSet:
@@ -176,12 +183,12 @@ def fetch_jwks(client: httpx.Client) -> dict:
     try:
         response = client.get(JWKS_URL)
         response.raise_for_status()
-    except httpx.HTTPError as exc:
+        return response.json()
+    except (httpx.HTTPError, ValueError) as exc:  # ValueError: a 200 that isn't JSON
         status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
         raise SSOError(
             f"Could not fetch EVE's signing keys: {exc.__class__.__name__}", status, outage=True
         ) from None
-    return response.json()
 
 
 def verify_access_token(token: str, jwks: dict, client_id: str) -> CharacterIdentity:

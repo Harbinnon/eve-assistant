@@ -26,6 +26,7 @@ class LoggedInCharacter:
     name: str
     scopes: tuple[str, ...]
     added_at: float
+    refused_at: float | None = None  # when EVE last said this login has expired
 
     @property
     def missing_scopes(self) -> tuple[str, ...]:
@@ -49,6 +50,7 @@ def _to_character(character_id: str, entry: dict) -> LoggedInCharacter:
         name=entry["name"],
         scopes=tuple(entry["scopes"]),
         added_at=entry["added_at"],
+        refused_at=entry.get("refused_at"),
     )
 
 
@@ -153,20 +155,44 @@ class AccessTokens:
 def refresh_access(
     config: Config, store: SecretStore, client: httpx.Client, character_id: int
 ) -> sso.TokenSet:
-    data = store.load()
-    entry = _characters(data).get(str(character_id))
+    """New tokens for the character. The refresh token is saved if EVE replaced it;
+    a login EVE says has expired is marked refused_at, until it works or is replaced."""
+    entry = _characters(store.load()).get(str(character_id))
     if entry is None:
         raise sso.SSOError(f"Character {character_id} is not logged in. Run: eve-assistant login")
-    tokens = sso.refresh(client, config.client_id, entry["refresh_token"])
-    identity = sso.verify_access_token(
-        tokens.access_token, sso.fetch_jwks(client), config.client_id
-    )
+    used = entry["refresh_token"]
+    # The signing keys come first: answering a refresh can end the old token, so a new
+    # one that couldn't be checked, and so wasn't kept, would lose the login. They are
+    # read each time because keys kept from earlier may not include the one just used.
+    keys = sso.fetch_jwks(client)
+    try:
+        tokens = sso.refresh(client, config.client_id, used)
+    except sso.SSOError as exc:
+        if exc.refusal == sso.EXPIRED:
+            _update_login(store, character_id, used, refused_at=time.time())
+        raise
+    identity = sso.verify_access_token(tokens.access_token, keys, config.client_id)
     if identity.character_id != character_id:
         raise sso.SSOError("The refreshed token belongs to a different character.")
-    entry["refresh_token"] = tokens.refresh_token
-    entry["scopes"] = list(identity.scopes)
-    store.save(data)
+    _update_login(
+        store,
+        character_id,
+        used,
+        refresh_token=tokens.refresh_token,
+        scopes=list(identity.scopes),
+        refused_at=None,
+    )
     return tokens
+
+
+def _update_login(store: SecretStore, character_id: int, used: str, **changes) -> None:
+    """Change a stored login, unless it was replaced or removed while EVE answered
+    (another process, such as the command line, may have done so)."""
+    data = store.load()
+    entry = _characters(data).get(str(character_id))
+    if entry is not None and entry["refresh_token"] == used:
+        entry.update(changes)
+        store.save(data)
 
 
 def logout(store: SecretStore, character_id: int) -> bool:

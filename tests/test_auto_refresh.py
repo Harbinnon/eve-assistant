@@ -63,7 +63,7 @@ def fake_esi(monkeypatch):
     monkeypatch.setattr(
         refresh.auth,
         "list_characters",
-        lambda _s: [SimpleNamespace(character_id=7, name="Miner", scopes=SCOPES)],
+        lambda _s: [SimpleNamespace(character_id=7, name="Miner", scopes=SCOPES, refused_at=None)],
     )
     monkeypatch.setattr(refresh.auth, "http_client", lambda _c: contextlib.nullcontext(None))
     monkeypatch.setattr(
@@ -148,7 +148,7 @@ def test_a_character_added_just_now_is_snapshotted(tmp_path, monkeypatch):
     monkeypatch.setattr(
         refresh.auth,
         "list_characters",
-        lambda _s: [SimpleNamespace(character_id=8, name="Newbie", scopes=SCOPES)],
+        lambda _s: [SimpleNamespace(character_id=8, name="Newbie", scopes=SCOPES, refused_at=None)],
     )
     monkeypatch.setattr(refresh.auth, "http_client", lambda _c: contextlib.nullcontext(None))
     monkeypatch.setattr(

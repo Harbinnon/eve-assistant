@@ -394,6 +394,16 @@ def _login_messages(rows: list[_Row]) -> list[Message]:
     return found
 
 
+def _own_messages(rows: list[_Row]) -> list[Message]:
+    """The tool's own side. A delivery is tried again a minute later, so only one
+    that failed twice is worth a message."""
+    return [
+        _message(row.key, [row], row.what, "/settings")
+        for row in rows
+        if row.key != DISCORD or row.tries > 1
+    ]
+
+
 def messages(db: sqlite3.Connection, now: datetime) -> list[Message]:
     """What's worth telling the owner now and hasn't been. Call it after record."""
     rows = [_row(r) for r in db.execute("SELECT * FROM health_problems ORDER BY key")]
@@ -406,10 +416,7 @@ def messages(db: sqlite3.Connection, now: datetime) -> list[Message]:
     long_outage = outage is not None and outage.lasted >= OUTAGE_AFTER
 
     found = _login_messages([r for r in by_kind.get("login", []) if r.last_failed == just_failed])
-    for row in by_kind.get("app", []):
-        # A delivery is tried again a minute later; failing twice is worth a message.
-        if row.key != DISCORD or row.tries > 1:
-            found.append(_message(row.key, [row], row.what, "/settings"))
+    found += _own_messages(by_kind.get("app", []))
     for row in by_kind.get("recovered", []):
         found.append(_message("recovered", [row], _recovered_text(row)))
     if _in_downtime(now):
