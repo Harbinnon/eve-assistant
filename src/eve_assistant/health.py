@@ -146,16 +146,17 @@ class _Row:
 
 
 def _row(record: sqlite3.Row) -> _Row:
+    kept = dict(record)
     return _Row(
-        record["key"],
-        record["kind"],
-        record["what"],
-        tuple(json.loads(record["characters"])),
-        tuple(json.loads(record["causes"])),
-        datetime.fromisoformat(record["since"]),
-        datetime.fromisoformat(record["last_failed"]),
-        record["tries"],
-        record["reported_at"] is not None,
+        kept["key"],
+        kept["kind"],
+        kept["what"],
+        tuple(json.loads(kept["characters"])),
+        tuple(json.loads(kept["causes"])),
+        datetime.fromisoformat(kept["since"]),
+        datetime.fromisoformat(kept["last_failed"]),
+        kept["tries"],
+        kept["reported_at"] is not None,
     )
 
 
@@ -258,12 +259,17 @@ def _listed(items: Iterable[str]) -> str:
     return " and ".join([", ".join(items[:-1]), items[-1]] if len(items) > 1 else items)
 
 
+def _count(number: int, what: str) -> str:
+    """ "1 hour", "2 hours"."""
+    return f"{number} {what}" if number == 1 else f"{number} {what}s"
+
+
 def _duration(length: timedelta) -> str:
     """ "35 minutes", "1 hour 10 minutes", "2 days 3 hours"."""
     minutes = max(1, round(length.total_seconds() / 60))
     days, rest = divmod(minutes, 24 * 60)
     parts = [(days, "day"), (rest // 60, "hour"), (rest % 60, "minute")]
-    said = [f"{count} {unit}{'' if count == 1 else 's'}" for count, unit in parts if count]
+    said = [_count(number, unit) for number, unit in parts if number]
     return " ".join(said[:2])
 
 
@@ -285,12 +291,9 @@ def _outage_text(row: _Row) -> str:
     codes = _codes(row.causes)
     numbers = "/".join(c for c in codes if c.isdigit())
     why = ", ".join([*([numbers] if numbers else []), *(c for c in codes if not c.isdigit())])
-    count = len(row.characters)
-    affected = (
-        f"{count} character{'' if count == 1 else 's'} affected."
-        if count
-        else "Only public data, such as prices, is affected."
-    )
+    affected = "Only public data, such as prices, is affected."
+    if row.characters:
+        affected = f"{_count(len(row.characters), 'character')} affected."
     # Nothing answering at all could just as well be this end.
     hint = " Either they're down or this server's internet is." if codes == [NO_ANSWER] else ""
     return (
@@ -378,6 +381,19 @@ def _in_downtime(now: datetime) -> bool:
     return DOWNTIME[0] <= now.astimezone(UTC).time() < DOWNTIME[1]
 
 
+def _login_messages(rows: list[_Row]) -> list[Message]:
+    """What only the owner can fix: the app refused, and every expired login in one."""
+    found = [
+        _message("app-refused", [row], _refused_text(row), "/settings", "high")
+        for row in rows
+        if row.key == APP_REFUSED
+    ]
+    expired = [row for row in rows if row.key != APP_REFUSED]
+    if expired:
+        found.append(_message("login", expired, _expired_text(expired), "/characters", "high"))
+    return found
+
+
 def messages(db: sqlite3.Connection, now: datetime) -> list[Message]:
     """What's worth telling the owner now and hasn't been. Call it after record."""
     rows = [_row(r) for r in db.execute("SELECT * FROM health_problems ORDER BY key")]
@@ -386,18 +402,10 @@ def messages(db: sqlite3.Connection, now: datetime) -> list[Message]:
     for row in rows:
         if not row.reported:
             by_kind.setdefault(row.kind, []).append(row)
-    logins = [r for r in by_kind.get("login", []) if r.last_failed == just_failed]
-    expired = [r for r in logins if r.key != APP_REFUSED]
     outage = next((r for r in rows if r.key == OUTAGE), None)
     long_outage = outage is not None and outage.lasted >= OUTAGE_AFTER
 
-    found = [
-        _message("app-refused", [r], _refused_text(r), "/settings", "high")
-        for r in logins
-        if r.key == APP_REFUSED
-    ]
-    if expired:
-        found.append(_message("login", expired, _expired_text(expired), "/characters", "high"))
+    found = _login_messages([r for r in by_kind.get("login", []) if r.last_failed == just_failed])
     for row in by_kind.get("app", []):
         # A delivery is tried again a minute later; failing twice is worth a message.
         if row.key != DISCORD or row.tries > 1:
