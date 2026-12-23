@@ -487,8 +487,9 @@ the last check with a matching trade in the wallet since it was placed.
 
 **Health alerts are grouped and quiet** (`v0.22.0`; the first version sent
 one per character and kind of data, again every hour, nearly all of it EVE's
-servers being down for a moment). What a refresh finds wrong is sorted by what kind of failure it
-was, from the error itself and never from its wording:
+servers being down for a moment). What a refresh finds wrong is sorted by
+what kind of failure it was, from the error itself and never from its
+wording:
 
 | Kind | What counts | When it's sent |
 |---|---|---|
@@ -1255,9 +1256,18 @@ command.
 Game logs are read on every tick. A rate limit stops the tick and the next
 one waits as long as ESI asked. All ESI work (the background, the Refresh
 button, session snapshots, planning) shares one lock, so login tokens are
-never refreshed twice at once. Every page footer says when the last check
-ran and shows its first problem, if any. `[app] auto_refresh = false` in
-`config/local.toml` turns it off.
+never refreshed twice at once (planning together missed it until `v0.22.1`,
+so a refresh at the same moment could put back an old token).
+
+A login EVE says has expired (`invalid_grant`) is tried again once an hour,
+not every minute: only logging in again brings it back, and that replaces
+the stored login, so the next tick sees it. Meanwhile it stays listed as a
+problem, so its health alert (4.7) is neither repeated nor lost. The Refresh
+button always tries. An app EVE's login service doesn't accept is still
+tried every minute, as the fix is a setting and should show at once.
+
+Every page footer says when the last check ran and shows its first problem,
+if any. `[app] auto_refresh = false` in `config/local.toml` turns it off.
 
 ### Net worth over time
 
@@ -1319,7 +1329,12 @@ hangars, not price moves. The line is a small SVG drawn on the server.
 
 The **PKCE** flow needs **no client secret**: the client ID is not secret,
 and only refresh tokens are. Tokens are assumed to rotate on every
-refresh, and the new one is always saved. Read-only scopes:
+refresh, and the new one is always saved. EVE's signing keys are fetched
+before each refresh, never after: a new token that couldn't be checked
+wouldn't be saved, and the old one may no longer work. They aren't kept
+between refreshes, since kept keys would bring that back whenever EVE changes
+them. A token that turns out to be another character's is never saved.
+Read-only scopes:
 
 | Scope | Why |
 |---|---|

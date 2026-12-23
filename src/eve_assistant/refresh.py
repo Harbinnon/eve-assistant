@@ -43,7 +43,7 @@ from eve_assistant import (
 from eve_assistant.config import Config
 from eve_assistant.esi import PLANETS_SCOPE
 from eve_assistant.esi.client import EsiClient, EsiError, EsiRateLimited
-from eve_assistant.esi.sso import SSOError
+from eve_assistant.esi.sso import EXPIRED, SSOError
 from eve_assistant.secrets_store import SecretStore
 
 ESI_LOCK = threading.Lock()
@@ -287,6 +287,7 @@ def plan_now(
         db.close()
 
 
+@_one_at_a_time
 def team_plan_now(
     config: Config,
     secrets: SecretStore,
@@ -324,6 +325,9 @@ ONLINE_FAST = timedelta(minutes=2)
 ONLINE_MEDIUM = timedelta(minutes=15)
 EVERYTHING = timedelta(hours=1)
 ONLINE_CHECK = timedelta(minutes=5)  # how soon a character logging in is noticed
+# How often a login EVE said has expired is tried again. Only logging in again brings
+# it back, and that is noticed at once; this is in case EVE was wrong.
+REFUSED_AGAIN = timedelta(hours=1)
 FORCE_AFTER = timedelta(minutes=5)  # ESI caches market orders this long
 PRICES_EVERY = timedelta(hours=6)
 FREELANCE_EVERY = timedelta(minutes=30)
@@ -350,6 +354,20 @@ def due_kinds(db, character_id: int, now: datetime) -> set[str]:
         if last is None or now - datetime.fromisoformat(last) >= interval(kind.name, online):
             due.add(kind.name)
     return due
+
+
+def _refused(character: auth.LoggedInCharacter, now: datetime) -> SSOError | None:
+    """What EVE said about this login, while it's too soon to ask again."""
+    if character.refused_at is None:
+        return None
+    at = datetime.fromtimestamp(character.refused_at, UTC)
+    if now - at >= REFUSED_AGAIN:
+        return None
+    return SSOError(
+        "this EVE login has expired or been revoked. Log the character in again, on the "
+        f"Characters page. (EVE last said so at {at:%H:%M} UTC; it's asked once an hour.)",
+        refusal=EXPIRED,
+    )
 
 
 @dataclass
@@ -518,6 +536,12 @@ def _refresh_due(
     work = []
     for character in characters:
         snapshots.ensure_character(db, character.character_id, character.name)
+        refused = _refused(character, now)
+        if refused:  # still a problem, so it stays listed and its alert isn't repeated
+            report.problems.append(
+                health.login_problem(refused, character.character_id, character.name)
+            )
+            continue
         due = due_kinds(db, character.character_id, now)
         if due:
             work.append((character, due))

@@ -37,6 +37,7 @@ class World:
         self.esi = self.login = self.relay = self.discord = lambda _request: None
         self.data = {}  # ESI kind -> what it answers
         self.sent, self.game = [], []  # messages that arrived: health, Discord
+        self.asked = []  # when Ana's login was tried
         self.secrets = MemoryStore({"characters": {
             str(i): {"name": n, "refresh_token": f"r{i}", "scopes": list(SCOPES), "added_at": 0}
             for i, n in names.items()
@@ -51,6 +52,9 @@ class World:
             http, db, clock=self.now.timestamp, **kw))  # fmt: skip
         monkeypatch.setattr(sso, "verify_access_token", lambda token, *_a: SimpleNamespace(
             character_id=int(token), scopes=SCOPES))  # fmt: skip
+        clock = SimpleNamespace(time=lambda: self.now.timestamp())
+        monkeypatch.setattr(refresh.auth, "time", clock)
+        monkeypatch.setattr(sso, "time", clock)
         monkeypatch.setattr(refresh, "_public_due", lambda *_a: self.public)
         monkeypatch.setattr(refresh, "_refresh_public", self.read_public)
         monkeypatch.setattr(refresh.backups, "run_if_due", lambda *_a: list(self.backup))
@@ -90,6 +94,8 @@ class World:
                 self.game.append(json.loads(request.content)["content"])
             return answer
         if request.url.host == "login.eveonline.com":
+            if "refresh_token=r1" in request.content.decode():
+                self.asked.append(self.now)
             refused = self.login(request)
             if refused is not None:
                 return refused
@@ -103,6 +109,15 @@ class World:
         kind = request.url.path.rstrip("/").rpartition("/")[2]
         empty = {} if kind in OBJECTS or kind.isdigit() else []
         return httpx.Response(200, json=self.data.get(kind, empty))
+
+    def log_in_again(self, character_id=1):
+        """As finishing a login does: a new entry in place of the old one."""
+        self.secrets.data["characters"][str(character_id)] = {
+            "name": NAMES[character_id],
+            "refresh_token": f"r{character_id}",
+            "scopes": list(SCOPES),
+            "added_at": self.now.timestamp(),
+        }
 
     def tick(self):
         report = refresh.auto_refresh_once(self.config, self.secrets, self.path, self.now)
@@ -373,11 +388,69 @@ def test_logging_in_again_ends_it_so_a_later_expiry_is_told(world):
     eve.login = refused
     eve.run(5)
     eve.login = well
+    eve.log_in_again()
     eve.run(5)
     assert eve.problems() == {}
     eve.login = refused
     eve.run(10)
     assert len(eve.sent) == 2
+
+
+def test_an_expired_login_is_tried_hourly_and_stays_listed(world):
+    eve = world(names={1: "Ana", 2: "Ben"})
+    eve.login = refused
+    listed = [any(p.startswith("Ana: ") for p in eve.tick().problems) for _ in range(150)]
+    assert all(listed)
+    assert eve.asked == [EVENING, EVENING + minutes(60), EVENING + minutes(120)]
+    assert len(eve.sent) == 1
+    assert eve.problems().keys() == {"login:1"}  # Ben is still read
+
+
+def test_logging_in_again_is_noticed_at_once(world):
+    eve = world(names={1: "Ana"})
+    eve.login = refused
+    eve.run(10)
+    eve.login = well
+    eve.log_in_again()
+    assert eve.tick().problems == []
+    assert eve.asked[-1] == EVENING + minutes(10)
+    assert eve.problems() == {}
+    assert len(eve.sent) == 1
+
+
+def test_an_expired_login_found_by_a_button_is_still_told(world):
+    """The Refresh button finds it first, so the background doesn't ask again yet."""
+    eve = world(names={1: "Ana"})
+    eve.login = refused
+    refresh.refresh_all(eve.config, eve.secrets, eve.path)
+    assert eve.sent == []
+    eve.run(5)
+    assert len(eve.asked) == 1
+    assert len(eve.sent) == 1
+    refresh.refresh_all(eve.config, eve.secrets, eve.path)
+    assert len(eve.asked) == 2  # a person asking is always tried
+
+
+def test_an_expired_login_is_told_once_the_relay_is_back(world):
+    eve = world(names={1: "Ana"})
+    eve.login, eve.relay = refused, failing(502)
+    eve.run(20)
+    assert eve.sent == []
+    eve.relay = well
+    eve.run(100)
+    assert len(eve.sent) == 1
+
+
+def test_a_login_service_outage_doesnt_repeat_an_expired_login(world):
+    eve = world()
+    eve.login = refused
+    eve.run(50)
+    eve.login = failing(503)  # down when the hour is up
+    eve.run(60)
+    eve.login = refused
+    eve.run(90)
+    assert [t.partition(" ")[0] for t in eve.texts()] == ["Ana's", "EVE's", "EVE's"]
+    assert eve.problems().keys() == {"login:1"}
 
 
 def test_logins_that_expire_together_are_one_message(world):
