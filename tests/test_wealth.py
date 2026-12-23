@@ -205,7 +205,8 @@ def client(db_path):
     snap(conn, MINER, "orders", [SELL, BUY])
     snap(conn, MINER, "assets", [_item(4, ORE, 10_000)])
     snap(conn, MINER, "wallet_journal", [_entry(1, date.today().isoformat(),
-                                                "market_transaction", 5_000_000.0)])  # fmt: skip
+                                                "market_transaction", 5_000_000.0)],
+         store.utc_now())  # fmt: skip
     conn.close()
     with TestClient(create_app(db_path), base_url=LOCAL) as test_client:
         yield test_client

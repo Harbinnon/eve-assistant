@@ -37,8 +37,33 @@ EVE_AUDIENCE = "EVE Online"
 ALLOWED_ALGORITHMS = ("RS256", "ES256")
 
 
+# What OAuth's token endpoint answers when it works but says no (RFC 6749, 5.2).
+# invalid_grant is the login itself: expired, or revoked by its owner.
+EXPIRED = "invalid_grant"
+REFUSALS = frozenset(
+    {
+        EXPIRED,
+        "invalid_client",
+        "invalid_request",
+        "invalid_scope",
+        "unauthorized_client",
+        "unsupported_grant_type",
+    }
+)
+
+
 class SSOError(Exception):
-    """Login failed. The message is safe to show and never contains a token."""
+    """Login failed. The message is safe to show and never contains a token.
+
+    outage: the login service couldn't be reached or didn't work, so waiting is all
+    there is to do. refusal: it worked and said no, with this OAuth error code.
+    Neither: the token it gave didn't pass our checks."""
+
+    def __init__(
+        self, message: str, status: int | None = None, refusal: str = "", outage: bool = False
+    ):
+        super().__init__(message)
+        self.status, self.refusal, self.outage = status, refusal, outage
 
 
 @dataclass(frozen=True)
@@ -103,13 +128,23 @@ def _token_request(client: httpx.Client, form: dict[str, str]) -> TokenSet:
             headers={"Content-Type": "application/x-www-form-urlencoded"},
         )
     except httpx.HTTPError as exc:
-        raise SSOError(f"Could not reach EVE's login service: {exc.__class__.__name__}") from None
+        raise SSOError(
+            f"Could not reach EVE's login service: {exc.__class__.__name__}", outage=True
+        ) from None
     if response.status_code != 200:
         # The body can echo request details; report only the status and error code.
         error = ""
         with contextlib.suppress(ValueError, AttributeError):
             error = str(response.json().get("error", ""))[:40]
-        raise SSOError(f"EVE's login service refused the request ({response.status_code} {error}).")
+        # A refusal is a 400 or 401 with an OAuth error code. Anything else (404, 5xx,
+        # a gateway's own error page) is the service not working.
+        refused = response.status_code in (400, 401) and error in REFUSALS
+        raise SSOError(
+            f"EVE's login service refused the request ({response.status_code} {error}).",
+            response.status_code,
+            refusal=error if refused else "",
+            outage=not refused,
+        )
     body = response.json()
     return TokenSet(
         access_token=body["access_token"],
@@ -142,7 +177,10 @@ def fetch_jwks(client: httpx.Client) -> dict:
         response = client.get(JWKS_URL)
         response.raise_for_status()
     except httpx.HTTPError as exc:
-        raise SSOError(f"Could not fetch EVE's signing keys: {exc.__class__.__name__}") from None
+        status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+        raise SSOError(
+            f"Could not fetch EVE's signing keys: {exc.__class__.__name__}", status, outage=True
+        ) from None
     return response.json()
 
 

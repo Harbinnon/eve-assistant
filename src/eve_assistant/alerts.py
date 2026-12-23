@@ -1,5 +1,5 @@
 """Alerts (roadmap 7.1): things to do in game to Discord, the tool's own
-health to ntfy, nothing else, and each only once.
+health to an address of its own, nothing else, and each only once.
 
 Discord (a channel's webhook) gets what needs action in game, each with a
 link back to the dashboard:
@@ -13,19 +13,19 @@ link back to the dashboard:
 - an extractor on a planet has stopped;
 - a goal has been reached: its skills trained and its ISK in the wallet.
 
-ntfy (a topic's address) gets the tool's health: the problems a background
-refresh reports (a login that can't be refreshed, ESI errors, being asked to
-slow down), each at most once an hour.
+The health alerts' address gets the tool's own problems, grouped and quiet
+(health.py decides what's worth one). It takes ntfy-style messages: the text as
+the body, with Title, Click and Priority headers. In code and settings names the
+channel is still called "ntfy".
 
 Both addresses let whoever holds them post, so they are secrets: they live in
 the secret store, entered through `eve-assistant alerts-setup` (a hidden
 prompt), never in config, the database or chat. On the hosted server they can
-come from its root-owned env file instead (ENV_ADDRESSES, which win), with an
-ntfy token for a topic that needs one. Every alert sent is kept in
+come from its root-owned env file instead (ENV_ADDRESSES, which win), with a
+token for a health address that needs one. Every alert sent is kept in
 sent_alerts (append-only), and its key stops it being sent twice.
 """
 
-import hashlib
 import json
 import os
 import sqlite3
@@ -56,6 +56,7 @@ class Alert:
     channel: str  # discord or ntfy
     text: str
     path: str = "/today"  # the dashboard page it links to
+    priority: str = ""  # health alerts only: "high" when the owner has to act
 
 
 def _at(text: str | None) -> datetime | None:
@@ -66,8 +67,8 @@ def _at(text: str | None) -> datetime | None:
 
 
 def addresses(store: SecretStore | None) -> dict[str, str]:
-    """The Discord webhook and ntfy topic, by channel: from the environment if
-    set there, otherwise as saved in the secret store."""
+    """The Discord webhook and the health alerts' address, by channel: from the
+    environment if set there, otherwise as saved in the secret store."""
     found = dict(store.load().get(STORE_ENTRY, {})) if store is not None else {}
     for channel, name in ENV_ADDRESSES.items():
         if os.environ.get(name):
@@ -86,7 +87,7 @@ def save_address(store: SecretStore, channel: str, address: str | None) -> None:
                 "That isn't a Discord webhook address (https://discord.com/api/webhooks/…)."
             )
         if channel == "ntfy" and not address.startswith("https://"):
-            raise AlertError("The ntfy topic's address must start with https://.")
+            raise AlertError("The health alerts' address must start with https://.")
     data = store.load()
     saved = data.setdefault(STORE_ENTRY, {})
     if address is None:
@@ -240,16 +241,7 @@ def game_alerts(db: sqlite3.Connection, now: datetime | None = None) -> list[Ale
     return found + _goals(db)
 
 
-def health_alerts(problems: list[str], now: datetime | None = None) -> list[Alert]:
-    """A background refresh's problems, each at most once an hour."""
-    hour = (now or datetime.now(UTC)).strftime("%Y-%m-%dT%H")
-    return [
-        Alert(f"health:{hour}:{hashlib.sha256(p.encode()).hexdigest()[:16]}", "ntfy", p)
-        for p in dict.fromkeys(problems)
-    ]
-
-
-def _sent(db: sqlite3.Connection, key: str) -> bool:
+def was_sent(db: sqlite3.Connection, key: str) -> bool:
     return db.execute("SELECT 1 FROM sent_alerts WHERE key = ?", (key,)).fetchone() is not None
 
 
@@ -259,6 +251,8 @@ def _post(http: httpx.Client, channel: str, address: str, alert: Alert, dashboar
         response = http.post(address, json={"content": f"{alert.text}\n<{link}>"})
     else:
         headers = {"Title": "EVE Assistant", "Click": link}
+        if alert.priority:
+            headers["Priority"] = alert.priority
         if os.environ.get(NTFY_AUTH_ENV):
             headers["Authorization"] = f"Bearer {os.environ[NTFY_AUTH_ENV]}"
         response = http.post(address, content=alert.text.encode(), headers=headers)
@@ -279,14 +273,13 @@ def send(
     count, problems = 0, []
     for alert in alerts:
         address = saved.get(alert.channel)
-        if not address or _sent(db, alert.key):
+        if not address or was_sent(db, alert.key):
             continue
         try:
             _post(http, alert.channel, address, alert, dashboard)
         except httpx.HTTPError as exc:
-            problems.append(
-                f"Alert to {alert.channel.capitalize()} failed: {exc.__class__.__name__}"
-            )
+            what = "Alert to Discord" if alert.channel == "discord" else "Health alert"
+            problems.append(f"{what} failed: {exc.__class__.__name__}")
             continue
         db.execute(
             "INSERT INTO sent_alerts (key, channel, text, sent_at) VALUES (?, ?, ?, ?)",

@@ -476,15 +476,38 @@ dashboard.
 **Discord** (optional, via webhook) gets alerts that need action in game:
 job finished, order sold or undercut, skill queue empty, courier due within
 six hours, extractor stopped, goal reached, each linking back to the
-dashboard. **Health of the tool itself** (token refresh failing, errors,
-rate-limit trouble) goes to a separate, optional ntfy topic, at most once an
-hour each, never mixed with game alerts. Built in milestone 7: checked after
+dashboard. **Health of the tool itself** goes to a separate, optional
+address, never mixed with game alerts. Built in milestone 7: checked after
 every background refresh, each alert sent once (kept, append-only, in
 sent_alerts). Both addresses let whoever has them post, so they're secrets:
 entered at a hidden prompt (`eve-assistant alerts-setup`) and kept in the
 secret store with the login tokens, never in config, the database or chat;
 Settings shows only whether each is set up. "Sold" means an order gone since
 the last check with a matching trade in the wallet since it was placed.
+
+**Health alerts are grouped and quiet** (`v0.22.0`; the first version sent
+one per character and kind of data, again every hour, nearly all of it EVE's
+servers being down for a moment). What a refresh finds wrong is sorted by what kind of failure it
+was, from the error itself and never from its wording:
+
+| Kind | What counts | When it's sent |
+|---|---|---|
+| Outage | EVE's servers or its login service don't answer, answer 5xx (for the login service, also 404 and anything else that isn't an OAuth refusal), or limit us | Once it has lasted 30 minutes: one message for all characters and data, and one when it's over. Nothing from 11:00 to 11:30 UTC, EVE's daily downtime |
+| Login | The login service answers 400 or 401 with an OAuth refusal: `invalid_grant` (expired or revoked) names the characters; any other says the app itself isn't accepted | At once, high priority, whatever else is down |
+| One kind of data | It failed every time for 2 hours (three hourly reads) while the rest works, or EVE refuses it (4xx) | Then, all in one message; high priority if access was refused |
+| The tool's own side | A failed backup, static data that won't load, game logs not found, a Discord delivery that failed twice | At once, downtime or not |
+
+- Each is sent once while it lasts. An outage is over when nothing has
+  failed for 10 minutes: with everyone offline a refresh asks EVE something
+  every 5 minutes, and one lucky answer in a bad hour shouldn't end it.
+- What is wrong now is kept in `health_problems` (rows go when it's over), so
+  a restart neither repeats a message nor forgets the "working again" one. It
+  is kept with no address set too: whatever is still wrong when one is set up
+  is sent then.
+- The message format is ntfy's (the text as the body; `Title`, `Click`,
+  `Priority` and a bearer token as headers), so anything that takes those can
+  receive it. The setting names still say `NTFY` for that reason.
+- The dashboard still shows every problem line of the last refresh at once.
 
 After a game update, a **"what changed for you"** panel lists changes to
 items and ships the player owns or plans to buy.
@@ -1362,8 +1385,8 @@ file is encrypted with Fernet from the cryptography library (already a
 dependency), with the key from the server's root-owned env file
 (`EVE_ASSISTANT_SECRET_KEY`), readable by the service's user only, and
 always written to a temporary file and swapped in, because login tokens
-change on every refresh. On the server, the alert addresses and an ntfy
-token can come from the same env file, as do the log sender's token
+change on every refresh. On the server, the alert addresses and the
+health alerts' token can come from the same env file, as do the log sender's token
 (`EVE_ASSISTANT_INGEST_TOKEN`) and an AI assistant's (`EVE_ASSISTANT_MCP_TOKEN`).
 On the gaming PC, both are kept in its DPAPI secret store (entered at a hidden
 prompt: `send-logs --setup`, `mcp --setup`). The ESI client secret is not used

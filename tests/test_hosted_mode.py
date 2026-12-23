@@ -448,7 +448,10 @@ def test_hosted_alerts_link_to_the_public_address(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(alerts, "send", lambda db, s, http, found, dashboard: sent.append(
         (http.headers["User-Agent"], dashboard)) or (1, []))  # fmt: skip
-    refresh.send_alerts(_hosted(tmp_path), None, None, [], None)
+    db = store.connect(":memory:")
+    now = datetime.now(UTC)
+    refresh.send_alerts(_hosted(tmp_path), None, db, refresh.AutoReport(), now, True)
+    db.close()
     agent, dashboard = sent[0]
     assert dashboard == "https://eve.example.com"
     assert agent.startswith("eve-assistant/")  # Discord refuses default client User-Agents

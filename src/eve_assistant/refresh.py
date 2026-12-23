@@ -22,6 +22,7 @@ from eve_assistant import (
     freelance,
     gamelogs,
     goals,
+    health,
     industry,
     losses,
     market,
@@ -189,7 +190,9 @@ def _snapshot_one(
         try:
             losses.update(db, esi, character_id)
         except EsiError as exc:
-            problems.append(f"{name}, losses: {exc}")
+            problems.append(
+                health.esi_problem(f"{name}, losses: {exc}", exc, "killmails", character_id, name)
+            )
     problems.extend(_extras(db, esi, character_id, name, kinds, granted))
     contracts.sync_projects(db, character_id)  # delivered couriers close their projects
     outcomes.update(db, character_id)  # newer data may settle earlier sessions
@@ -199,7 +202,11 @@ def _snapshot_one(
         f"{name}: {changed} changed, "
         f"{len(results) - changed - len(failed)} unchanged, {len(failed)} failed"
     )
-    return line, [*(f"{name}, {r.kind}: {r.detail}" for r in failed), *problems]
+    lines = [
+        health.esi_problem(f"{name}, {r.kind}: {r.detail}", r.error, r.kind, character_id, name)
+        for r in failed
+    ]
+    return line, [*lines, *problems]
 
 
 def _extras(db, esi: EsiClient, character_id: int, name: str, kinds, granted) -> list[str]:
@@ -210,12 +217,16 @@ def _extras(db, esi: EsiClient, character_id: int, name: str, kinds, granted) ->
         try:
             corporation.refresh(db, esi, character_id)
         except EsiError as exc:
-            problems.append(f"{name}, corporation: {exc}")
+            problems.append(
+                health.esi_problem(f"{name}, corporation: {exc}", exc, "public", character_id, name)
+            )
     if (kinds is None or "planets" in kinds) and (granted is None or PLANETS_SCOPE in granted):
         try:
             planets.refresh(db, esi, character_id)
         except EsiError as exc:
-            problems.append(f"{name}, planets: {exc}")
+            problems.append(
+                health.esi_problem(f"{name}, planets: {exc}", exc, "planets", character_id, name)
+            )
     return problems
 
 
@@ -346,6 +357,8 @@ class AutoReport:
     checked: dict[str, int] = field(default_factory=dict)  # character name -> kinds fetched
     problems: list[str] = field(default_factory=list)
     retry_after: float | None = None  # seconds, when EVE asked us to slow down
+    working: set[str] = field(default_factory=set)  # health keys of what was checked and works
+    asked: bool = False  # asked EVE for everything that was due
 
 
 def _freelance_due(db, now: datetime) -> bool:
@@ -358,7 +371,7 @@ def _refresh_freelance(db, esi: EsiClient, now: datetime) -> list[str]:
     try:
         freelance.refresh(db, esi)
     except EsiError as exc:
-        return [f"Freelance Jobs: {exc}"]
+        return [_public_problem("Freelance Jobs", exc)]
     db.execute(
         "INSERT INTO settings (key, value) VALUES (?, ?) "
         "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -366,6 +379,20 @@ def _refresh_freelance(db, esi: EsiClient, now: datetime) -> list[str]:
     )
     db.commit()
     return []
+
+
+PUBLIC_DATA = (
+    "Market prices",
+    "Freelance Jobs",
+    "Risk signals",
+    "Industry cost indices",
+    "Military campaigns",
+    "Sovereignty",
+)
+
+
+def _public_problem(what: str, exc: EsiError) -> health.Problem:
+    return health.esi_problem(f"{what}: {exc}", exc, what)
 
 
 def _prices_due(db, now: datetime) -> bool:
@@ -378,7 +405,7 @@ def _refresh_signals(db, esi: EsiClient, now: datetime) -> list[str]:
     try:
         signals.refresh(db, esi, now)
     except EsiError as exc:
-        return [f"Risk signals: {exc}"]
+        return [_public_problem("Risk signals", exc)]
     return []
 
 
@@ -389,7 +416,7 @@ def _refresh_sovereignty(db, esi: EsiClient, now: datetime) -> list[str]:
     try:
         sovereignty.refresh(db, esi, now)
     except EsiError as exc:
-        return [f"Sovereignty: {exc}"]
+        return [_public_problem("Sovereignty", exc)]
     return []
 
 
@@ -411,7 +438,7 @@ def _refresh_public(db, esi: EsiClient, now: datetime) -> list[str]:
         try:
             goals.update_prices(db, esi)
         except EsiError as exc:
-            problems.append(f"Market prices: {exc}")
+            problems.append(_public_problem("Market prices", exc))
     if _freelance_due(db, now):
         problems.extend(_refresh_freelance(db, esi, now))
     if signals.due(db, now):
@@ -420,12 +447,12 @@ def _refresh_public(db, esi: EsiClient, now: datetime) -> list[str]:
         try:
             industry.refresh(db, esi, now)
         except EsiError as exc:
-            problems.append(f"Industry cost indices: {exc}")
+            problems.append(_public_problem("Industry cost indices", exc))
     if campaigns.due(db, now):
         try:
             campaigns.refresh(db, esi, now)
         except EsiError as exc:
-            problems.append(f"Military campaigns: {exc}")
+            problems.append(_public_problem("Military campaigns", exc))
     problems.extend(_refresh_sovereignty(db, esi, now))
     return problems
 
@@ -445,7 +472,9 @@ def _check_static_data(config: Config, db_path, now: datetime) -> list[str]:
             with auth.http_client(config) as http:
                 sde.update_now(db, http, now)
     except sde.SdeError as exc:
-        return [str(exc)]
+        if exc.unreachable:
+            return [health.unreachable_problem(str(exc), exc.status)]
+        return [health.own_problem(str(exc), "static data")]
     finally:
         db.close()
     return []
@@ -461,54 +490,86 @@ def auto_refresh_once(
     """One background tick: fetch whatever is due for each logged-in character."""
     report = AutoReport()
     now = now or datetime.now(UTC)
-    report.problems.extend(backups.run_if_due(config.backups_dir, db_path, now))
+    backup = backups.run_if_due(config.backups_dir, db_path, now)
+    report.problems.extend(health.own_problem(line, "backup") for line in backup)
     report.problems.extend(_check_static_data(config, db_path, now))
     characters = auth.list_characters(secrets)
-    if not characters:
-        return report
     db = store.connect(db_path)
     try:
-        report.problems.extend(read_game_logs(config, db))
-        work = []
-        for character in characters:
-            snapshots.ensure_character(db, character.character_id, character.name)
-            due = due_kinds(db, character.character_id, now)
-            if due:
-                work.append((character, due))
-        if not work and not _public_due(db, now):
-            outcomes.update(db)
-            return report
-        with auth.http_client(config) as client:
-            esi = EsiClient(client, db, token_for=auth.AccessTokens(config, secrets, client).get)
-            for character, due in work:
-                try:
-                    _line, problems = _snapshot_one(
-                        db, esi, character.character_id, character.name, due, character.scopes
-                    )
-                except EsiRateLimited as exc:
-                    report.problems.append(_rate_limited(exc))
-                    report.retry_after = exc.retry_after
-                    return report
-                except SSOError as exc:
-                    report.problems.append(f"{character.name}: {exc}")
-                    continue
-                report.checked[character.name] = len(due)
-                report.problems.extend(problems)
-            report.problems.extend(_refresh_public(db, esi, now))
-        outcomes.update(db)
-        report.problems.extend(send_alerts(config, secrets, db, report.problems, now))
+        report.working |= {health.BACKUP, health.GAME_LOGS}  # unless there's a problem line
+        if not sde.update_failed(db):  # it stays failed for hours until the next try
+            report.working.add(health.STATIC_DATA)
+        refreshed = _refresh_due(config, secrets, db, characters, report, now)
+        report.problems.extend(send_alerts(config, secrets, db, report, now, refreshed))
     finally:
         db.close()
     return report
 
 
-def send_alerts(config: Config, secrets: SecretStore, db, problems: list[str], now) -> list[str]:
-    """Game alerts to Discord and this tick's problems to ntfy, when set up
-    (roadmap 7.1). Returns problem lines about sending."""
-    if not alerts.addresses(secrets):
-        return []
-    found = alerts.game_alerts(db, now) + alerts.health_alerts(problems, now)
+def _refresh_due(
+    config: Config, secrets: SecretStore, db, characters: list, report: AutoReport, now: datetime
+) -> bool:
+    """Fetch what's due into the report. Returns whether it got through it all, so
+    there may be something new to alert about."""
+    if not characters:
+        return False
+    logs = read_game_logs(config, db)
+    report.problems.extend(health.own_problem(line, "game logs") for line in logs)
+    work = []
+    for character in characters:
+        snapshots.ensure_character(db, character.character_id, character.name)
+        due = due_kinds(db, character.character_id, now)
+        if due:
+            work.append((character, due))
+    if not work and not _public_due(db, now):
+        outcomes.update(db)
+        return False
+    with auth.http_client(config) as client:
+        esi = EsiClient(client, db, token_for=auth.AccessTokens(config, secrets, client).get)
+        for character, due in work:
+            character_id, name = character.character_id, character.name
+            try:
+                _line, problems = _snapshot_one(db, esi, character_id, name, due, character.scopes)
+            except EsiRateLimited as exc:
+                limited = health.esi_problem(_rate_limited(exc), exc, "", character_id, name)
+                report.problems.append(limited)
+                report.retry_after = exc.retry_after
+                return False
+            except SSOError as exc:
+                report.problems.append(health.login_problem(exc, character_id, name))
+                continue
+            report.checked[name] = len(due)
+            report.problems.extend(problems)
+            report.working |= {health.data_key(character_id, k) for k in (*due, "login")}
+            report.working |= {health.login_key(character_id), health.APP_REFUSED}
+        report.problems.extend(_refresh_public(db, esi, now))
+        report.working |= {health.data_key(None, what) for what in PUBLIC_DATA}
+    report.asked = True
+    outcomes.update(db)
+    return True
+
+
+def send_alerts(
+    config: Config, secrets: SecretStore, db, report: AutoReport, now: datetime, refreshed: bool
+) -> list[str]:
+    """After a tick that refreshed something, the game alerts to Discord; after every
+    tick, what's worth saying about the tool's health to its own address (roadmap
+    7.1). Returns problem lines about sending."""
+    saved = alerts.addresses(secrets)
     # Links point where the owner can open them: the hosted copy's public address.
     dashboard = config.hosted.public_origin if config.hosted else alerts.DEFAULT_DASHBOARD
-    with auth.http_client(config) as http:  # carries the descriptive User-Agent
-        return alerts.send(db, secrets, http, found, dashboard)[1]
+    problems, undelivered = [], []
+    if saved and refreshed:
+        found = alerts.game_alerts(db, now)
+        with auth.http_client(config) as http:  # carries the descriptive User-Agent
+            problems = alerts.send(db, secrets, http, found, dashboard)[1]
+        undelivered = [health.own_problem(line, "discord") for line in problems]
+        report.working.add(health.DISCORD)
+    # Kept even without an address, so whatever is wrong when one is set up is known.
+    health.record(db, [*report.problems, *undelivered], report.working, report.asked, now)
+    messages = health.messages(db, now) if "ntfy" in saved else []
+    if messages:
+        with auth.http_client(config) as http:
+            problems += alerts.send(db, secrets, http, [m.alert for m in messages], dashboard)[1]
+        health.settle(db, messages, now)
+    return problems
